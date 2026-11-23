@@ -54,7 +54,8 @@ install: build
   sudo install -Dm 0755 result/bin/a2scache /usr/local/bin/a2scache
   sudo install -Dm 0644 packaging/a2scache-attach@.service /etc/systemd/system/a2scache-attach@.service
   sudo install -Dm 0644 packaging/a2scache-daemon.service /etc/systemd/system/a2scache-daemon.service
-  sudo install -Dm 0644 examples/a2scache.toml /etc/a2scache.toml
+  # 0600: the config may contain a plaintext RCON password.
+  sudo install -Dm 0600 examples/a2scache.toml /etc/a2scache.toml
   sudo systemctl daemon-reload
 
 # Remove build artifacts

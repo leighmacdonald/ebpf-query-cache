@@ -48,6 +48,7 @@ fn scrape_roundtrip() {
         ttl_ns: 30_000_000_000,
         interval: Duration::from_secs(10),
         timeout: Duration::from_millis(2000),
+        rcon: None,
     }];
     let f = register_all(&reg, &backends).expect("register");
 

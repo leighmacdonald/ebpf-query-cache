@@ -34,6 +34,7 @@ fn embedded_elf_has_ingress_program_and_maps() {
         "CACHE_MAP",
         "RATE_IP_MAP",
         "RATE_GLOBAL_MAP",
+        "PLAYER_MAP",
         "STATS_MAP",
     ] {
         assert!(obj.maps.contains_key(map), "map {map} missing");

@@ -31,6 +31,7 @@ use serde::Deserialize;
 
 use crate::bpf;
 use crate::metrics;
+use crate::rcon;
 use crate::{Error, Result};
 
 /// Set once SIGTERM/SIGINT arrives; all threads poll it.
@@ -99,6 +100,12 @@ fn default_global_capacity() -> u32 {
 fn default_global_refill_per_s() -> u32 {
     50_000
 }
+fn default_rcon_interval_secs() -> u64 {
+    5
+}
+fn default_player_ttl_secs() -> u64 {
+    30
+}
 
 /// Daemon-wide defaults; every field has a default so `[defaults]` may be
 /// omitted or partial.
@@ -121,6 +128,14 @@ pub struct DefaultsSection {
     pub global_capacity: u32,
     #[serde(default = "default_global_refill_per_s")]
     pub global_refill_per_s: u32,
+    /// How often to poll each server's RCON `status` for connected players.
+    #[serde(default = "default_rcon_interval_secs")]
+    pub rcon_interval_secs: u64,
+    /// How long a player IP stays in the BPF allowlist without being seen
+    /// again in `status`. Should be a few times `rcon_interval_secs` so a
+    /// transient RCON failure does not drop legitimate players.
+    #[serde(default = "default_player_ttl_secs")]
+    pub player_ttl_secs: u64,
 }
 
 impl Default for DefaultsSection {
@@ -133,6 +148,8 @@ impl Default for DefaultsSection {
             per_ip_refill_per_s: default_per_ip_refill_per_s(),
             global_capacity: default_global_capacity(),
             global_refill_per_s: default_global_refill_per_s(),
+            rcon_interval_secs: default_rcon_interval_secs(),
+            player_ttl_secs: default_player_ttl_secs(),
         }
     }
 }
@@ -168,6 +185,23 @@ pub struct ServerSection {
     /// Per-instance per-datagram receive timeout override (milliseconds;
     /// falls back to `[defaults]`).
     pub timeout_ms: Option<u64>,
+    /// RCON password. When set, this server's `status` is polled and every
+    /// connected player's IP is added to the BPF allowlist (all of that
+    /// player's packets then pass through untouched). Omit to disable.
+    /// Stored in plaintext — keep the config file root-only (0600).
+    pub rcon_password: Option<String>,
+    /// Per-instance RCON poll period override (seconds).
+    pub rcon_interval_secs: Option<u64>,
+    /// Per-instance player-IP expiry override (seconds).
+    pub player_ttl_secs: Option<u64>,
+}
+
+/// Effective RCON polling settings for one backend.
+#[derive(Clone, Debug)]
+pub struct RconConfig {
+    pub password: String,
+    pub interval: Duration,
+    pub player_ttl: Duration,
 }
 
 /// A validated backend: the per-thread refresh target.
@@ -185,6 +219,8 @@ pub struct Backend {
     pub interval: Duration,
     /// Effective per-instance per-datagram receive timeout.
     pub timeout: Duration,
+    /// RCON polling settings, when the backend opted in via `rcon_password`.
+    pub rcon: Option<RconConfig>,
 }
 
 impl Backend {
@@ -209,6 +245,31 @@ fn effective(d: &DefaultsSection, s: &ServerSection, label: &str) -> Result<(u64
         return Err(Error::Bad(format!("[{label}] timeout_ms must be >= 100")));
     }
     Ok((ttl_secs, interval_secs, timeout_ms))
+}
+
+/// Resolve RCON allowlist settings. Only called when the backend supplied a
+/// password; absent password means no polling and no allowlist updates.
+fn rcon_config(d: &DefaultsSection, s: &ServerSection, label: &str) -> Result<Option<RconConfig>> {
+    let Some(password) = s.rcon_password.clone() else {
+        return Ok(None);
+    };
+    let interval_secs = s.rcon_interval_secs.unwrap_or(d.rcon_interval_secs);
+    let ttl_secs = s.player_ttl_secs.unwrap_or(d.player_ttl_secs);
+    if interval_secs == 0 {
+        return Err(Error::Bad(format!(
+            "[{label}] rcon_interval_secs must be >= 1"
+        )));
+    }
+    if ttl_secs == 0 {
+        return Err(Error::Bad(format!(
+            "[{label}] player_ttl_secs must be >= 1"
+        )));
+    }
+    Ok(Some(RconConfig {
+        password,
+        interval: Duration::from_secs(interval_secs),
+        player_ttl: Duration::from_secs(ttl_secs),
+    }))
 }
 
 /// Read and validate the daemon config file.
@@ -251,6 +312,7 @@ pub fn load_config(path: &Path) -> Result<(FileConfig, Vec<Backend>)> {
                 ))
             })?;
         let (ttl_secs, interval_secs, timeout_ms) = effective(&cfg.defaults, s, &label)?;
+        let rcon = rcon_config(&cfg.defaults, s, &label)?;
         backends.push(Backend {
             ip,
             port: s.port,
@@ -259,6 +321,7 @@ pub fn load_config(path: &Path) -> Result<(FileConfig, Vec<Backend>)> {
             ttl_ns: ttl_secs.saturating_mul(1_000_000_000),
             interval: Duration::from_secs(interval_secs),
             timeout: Duration::from_millis(timeout_ms),
+            rcon,
         });
     }
     validate_backends(&backends, CACHE_MAX_ENTRIES)?;
@@ -713,6 +776,91 @@ fn backend_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStat
     log::info!("[{}] stopped", backend.label);
 }
 
+/// Poll one backend's RCON `status` and refresh its connected players in
+/// `PLAYER_MAP`. Runs alongside the A2S refresh loop for the same backend.
+///
+/// Each poll uses a fresh connection: a stale or half-dead TCP session can
+/// never leave the allowlist unfreshed, and re-authenticating every few
+/// seconds is cheap. Every IP seen in `status` gets its expiry pushed into
+/// the future; IPs that disappear simply lapse after `player_ttl`, so we
+/// never have to explicitly delete entries (and a transient RCON failure
+/// does not drop legitimate players).
+fn rcon_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStates) {
+    let Some(rcfg) = backend.rcon.clone() else {
+        return;
+    };
+    let label = backend.label.clone();
+    let target = backend.addr();
+    let timeout = backend.timeout;
+    log::info!(
+        "[{}] RCON polling every {}s (player ttl {}s)",
+        label,
+        rcfg.interval.as_secs(),
+        rcfg.player_ttl.as_secs()
+    );
+    let mut first_success = true;
+
+    loop {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let poll = (|| -> Result<Vec<Ipv4Addr>> {
+            let mut conn = rcon::Rcon::connect(target, timeout)?;
+            conn.authenticate(&rcfg.password)?;
+            let status = conn.command("status")?;
+            Ok(rcon::parse_status(&status))
+        })();
+
+        let mut ok = false;
+        match poll {
+            Ok(ips) => {
+                let write = (|| -> Result<()> {
+                    let mut map = bpf::open_player_map(&pin_dir)?;
+                    let now = bpf::now_ns()?;
+                    let expiry = now.saturating_add(rcfg.player_ttl.as_secs() * 1_000_000_000);
+                    for ip in &ips {
+                        // `to_bits()` is `u32::from_be_bytes(octets)` — the
+                        // same host-order key the BPF program derives from
+                        // the packet's source address.
+                        map.insert(ip.to_bits(), expiry, 0)?;
+                    }
+                    Ok(())
+                })();
+                match write {
+                    Ok(()) => {
+                        ok = true;
+                        if first_success {
+                            log::info!(
+                                "[{label}] RCON: first player list received ({} IP(s))",
+                                ips.len()
+                            );
+                            first_success = false;
+                        }
+                        log::debug!("[{label}] RCON: {} player IP(s) refreshed", ips.len());
+                    }
+                    Err(e) => log::warn!("[{label}] cannot update PLAYER_MAP: {e}"),
+                }
+            }
+            Err(e) => log::warn!("[{label}] RCON poll failed ({e}); keeping current allowlist"),
+        }
+
+        {
+            let mut guard = states.lock().unwrap_or_else(|p| p.into_inner());
+            let s = guard.entry(label.clone()).or_default();
+            s.rcon_up = ok;
+            if ok {
+                s.rcon_last_success_unix = unix_now();
+            }
+        }
+
+        if sleep_shutdown(rcfg.interval) {
+            break;
+        }
+    }
+    log::info!("[{label}] RCON polling stopped");
+}
+
 /// Run the refresh daemon until SIGTERM/SIGINT.
 ///
 /// `metrics_listen` is the resolved `/metrics` listen address (the CLI
@@ -759,12 +907,20 @@ pub fn serve(
     let states = metrics::new_backend_states();
     let mut handles = Vec::with_capacity(backends.len());
     for b in &backends {
-        let pin_dir = pin_dir.clone();
+        let backend_pin_dir = pin_dir.clone();
         let backend = b.clone();
-        let states = states.clone();
+        let backend_states = states.clone();
         handles.push(thread::spawn(move || {
-            backend_loop(pin_dir, backend, states)
+            backend_loop(backend_pin_dir, backend, backend_states)
         }));
+        if b.rcon.is_some() {
+            let rcon_pin_dir = pin_dir.clone();
+            let rcon_backend = b.clone();
+            let rcon_states = states.clone();
+            handles.push(thread::spawn(move || {
+                rcon_loop(rcon_pin_dir, rcon_backend, rcon_states)
+            }));
+        }
     }
 
     if let Some(addr) = metrics_listen {
@@ -879,6 +1035,55 @@ timeout_ms = 900
     }
 
     #[test]
+    fn rcon_config_defaults_and_overrides() {
+        let (cfg, backends) = load_str(
+            r#"
+[defaults]
+rcon_interval_secs = 7
+player_ttl_secs = 45
+
+[[server]]
+ip = "10.0.0.1"
+port = 27015
+rcon_password = "secret"
+
+[[server]]
+ip = "10.0.0.2"
+port = 27015
+rcon_password = "secret2"
+rcon_interval_secs = 2
+player_ttl_secs = 90
+
+[[server]]
+ip = "10.0.0.3"
+port = 27015
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.defaults.player_ttl_secs, 45);
+        let r = backends[0].rcon.as_ref().expect("rcon enabled");
+        assert_eq!(r.password, "secret");
+        assert_eq!(r.interval, Duration::from_secs(7));
+        assert_eq!(r.player_ttl, Duration::from_secs(45));
+        let r = backends[1].rcon.as_ref().expect("rcon enabled");
+        assert_eq!(r.interval, Duration::from_secs(2));
+        assert_eq!(r.player_ttl, Duration::from_secs(90));
+        assert!(backends[2].rcon.is_none(), "no password -> no polling");
+    }
+
+    #[test]
+    fn rcon_disabled_by_default_and_floors_enforced() {
+        let (_, backends) = load_str("[[server]]\nip=\"10.0.0.1\"\nport=27015\n").unwrap();
+        assert!(backends[0].rcon.is_none());
+        for raw in [
+            "[[server]]\nip=\"10.0.0.1\"\nport=27015\nrcon_password=\"x\"\nrcon_interval_secs=0\n",
+            "[[server]]\nip=\"10.0.0.1\"\nport=27015\nrcon_password=\"x\"\nplayer_ttl_secs=0\n",
+        ] {
+            assert!(load_str(raw).is_err(), "accepted bad RCON config: {raw}");
+        }
+    }
+
+    #[test]
     fn rejects_duplicate_keys_and_overfull_config() {
         // Direct unit test of validate_backends with a tiny capacity, since
         // CACHE_MAX_ENTRIES itself is far too high to fill in a test.
@@ -890,6 +1095,7 @@ timeout_ms = 900
             ttl_ns: 1_000_000_000,
             interval: Duration::from_secs(1),
             timeout: Duration::from_millis(100),
+            rcon: None,
         };
         validate_backends(&[backend(1, 1)], 2).unwrap();
         validate_backends(&[backend(1, 1), backend(1, 2)], 2).unwrap();
@@ -980,6 +1186,7 @@ port = 27016
             ttl_ns: 30 * 1_000_000_000,
             interval: Duration::from_secs(10),
             timeout: Duration::from_millis(2000),
+            rcon: None,
         };
         (cache_key(u32::from(b.ip), b.port), b.addr())
     }

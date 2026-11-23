@@ -15,6 +15,9 @@
 #      from cache simultaneously; `status` reports count/capacity + names
 #   9. prometheus /metrics endpoint: scrape the daemon, check families +
 #      backend health, and watch a BPF counter advance across two scrapes
+#   10. RCON connected-player allowlist: a player reported by RCON `status`
+#      passes all packets straight through (no cache/rewrite/rate limit),
+#      other IPs stay limited, and the entry lapses when RCON stops listing it
 #
 # Requires: root (CAP_BPF/CAP_NET_ADMIN), kernel >= 5.2 (BTF + netlink
 # clsact attach), python3, and a mounted bpffs at /sys/fs/bpf (pins).
@@ -86,6 +89,7 @@ cleanup() {
 	[ -n "$FAKE_A_PID" ] && kill "$FAKE_A_PID" 2>/dev/null || true
 	[ -n "$FAKE_B_PID" ] && kill "$FAKE_B_PID" 2>/dev/null || true
 	[ -n "${SCALE_PIDS:-}" ] && kill $SCALE_PIDS 2>/dev/null || true
+	[ -n "${EXTRA_PIDS:-}" ] && kill $EXTRA_PIDS 2>/dev/null || true
 	wait 2>/dev/null || true
 	"$BIN" clean "$VH" --pin-dir "$PINS" >/dev/null 2>&1 || true
 	rm -rf "$PINS" 2>/dev/null || true
@@ -145,6 +149,8 @@ cnt() { cat "$1" 2>/dev/null || echo 0; }
 
 # PIDs of the scenario-8 scale fake servers (all killed by `cleanup`).
 SCALE_PIDS=""
+# PIDs of any extra fakes started by later scenarios.
+EXTRA_PIDS=""
 
 echo "e2e: cleaning stale smoke-test state (a2ssmoke netns / veth-h)"
 ip netns del a2ssmoke 2>/dev/null || true
@@ -608,8 +614,8 @@ scrape "$SCRATCH/m1"
 
 check "metrics: BPF event family with HELP/TYPE headers" \
 	grep -q "# TYPE a2scache_bpf_events_total counter" "$SCRATCH/m1"
-check "metrics: all 18 BPF event series present" \
-	test "$(grep -c '^a2scache_bpf_events_total{' "$SCRATCH/m1")" -eq 18
+check "metrics: all 19 BPF event series present" \
+	test "$(grep -c '^a2scache_bpf_events_total{' "$SCRATCH/m1")" -eq 19
 check "metrics: cache capacity is the compile-time 4096" \
 	test "$(metric 'a2scache_cache_capacity' "$SCRATCH/m1")" = "4096"
 check "metrics: the 8 scale instances are cached (>= 8 entries)" \
@@ -632,6 +638,161 @@ scrape "$SCRATCH/m2"
 S2=$(metric 'a2scache_bpf_events_total{stat="served_info"}' "$SCRATCH/m2")
 check "metrics: served_info counter advanced by exactly one cache hit" \
 	test "$S2" -eq $((S1 + 1))
+stop_daemon
+
+# ---------------------------------------------------------------------------
+echo
+echo "== 10. RCON connected-player allowlist"
+
+# One cached backend whose fake RCON `status` lists the netns client, plus one
+# deliberately uncached backend to observe the bypass (no cache entry means
+# every query would normally be classified + rate limited).
+RCON_PORTS=()
+for port in 27230 27231 27232 27233 27234 27235; do
+	if probe_port "$port"; then RCON_PORTS+=("$port"); fi
+	[ "${#RCON_PORTS[@]}" -eq 2 ] && break
+done
+[ "${#RCON_PORTS[@]}" -eq 2 ] || {
+	echo "e2e: found only ${#RCON_PORTS[@]} usable RCON ports (need 2)" >&2
+	exit 1
+}
+PORT_RCON=${RCON_PORTS[0]}
+PORT_UNKNOWN=${RCON_PORTS[1]}
+echo "e2e: RCON backend $PORT_RCON, uncached probe $PORT_UNKNOWN"
+
+# A second netns client address that RCON does NOT list.
+IP_OTHER=10.200.1.3
+ip netns exec "$NS" ip addr add "$IP_OTHER/24" dev "$VT"
+
+python3 "$SCRIPT_DIR/fake_server.py" --bind "$IP_H" --port "$PORT_RCON" \
+	--name RconBackend --players 1 --player-prefix Rcon \
+	--rcon-password testpass --rcon-player-ip "$IP_T" \
+	--counter "$SCRATCH/counter-rcon" >"$SCRATCH/fake-rcon.log" 2>&1 &
+RCON_FAKE_PID=$!
+python3 "$SCRIPT_DIR/fake_server.py" --bind "$IP_H" --port "$PORT_UNKNOWN" \
+	--name UnknownBackend --players 1 --player-prefix Unknown \
+	--counter "$SCRATCH/counter-unknown" >"$SCRATCH/fake-unknown.log" 2>&1 &
+UNKNOWN_FAKE_PID=$!
+EXTRA_PIDS="$RCON_FAKE_PID $UNKNOWN_FAKE_PID"
+sleep 0.5
+for pid in $EXTRA_PIDS; do
+	if ! kill -0 "$pid" 2>/dev/null; then
+		echo "e2e: scenario-10 fake server failed to start"
+		cat "$SCRATCH"/fake-rcon.log "$SCRATCH"/fake-unknown.log
+		exit 1
+	fi
+done
+
+RCON_METRIC_PORT=""
+for p in 19105 19106 19107; do
+	if python3 -c '
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", '"$p"'))
+s.close()
+'; then
+		RCON_METRIC_PORT=$p
+		break
+	fi
+done
+[ -n "$RCON_METRIC_PORT" ] || {
+	echo "e2e: no free loopback port for the RCON scenario metrics endpoint" >&2
+	exit 1
+}
+
+{
+	echo '[bpf]'
+	echo "pin_dir = \"$PINS\""
+	echo '[defaults]'
+	echo 'ttl_secs = 30'
+	echo 'interval_secs = 2'
+	echo 'timeout_ms = 1000'
+	# 3 tokens per IP: a 10-packet burst from a non-player must be limited.
+	echo 'per_ip_capacity = 3000'
+	echo 'per_ip_refill_per_s = 3000'
+	echo 'rcon_interval_secs = 1'
+	echo 'player_ttl_secs = 4'
+	echo '[metrics]'
+	echo "listen = \"127.0.0.1:$RCON_METRIC_PORT\""
+	echo '[[server]]'
+	echo "ip = \"$IP_H\""
+	echo "port = $PORT_RCON"
+	echo 'rcon_password = "testpass"'
+} >"$SCRATCH/daemon-rcon.toml"
+"$BIN" serve --config "$SCRATCH/daemon-rcon.toml" >"$SCRATCH/daemon-rcon.log" 2>&1 &
+DAEMON_PID=$!
+wait_warm 1 "$SCRATCH/daemon-rcon.log"
+
+for i in $(seq 1 20); do
+	grep -q 'RCON: first player list received' "$SCRATCH/daemon-rcon.log" && break
+	sleep 0.5
+done
+check "RCON: first player list received" \
+	grep -q 'RCON: first player list received (1 IP(s))' "$SCRATCH/daemon-rcon.log"
+
+rcon_scrape() {
+	python3 -c '
+import sys, urllib.request
+with open(sys.argv[1], "wb") as f:
+    f.write(urllib.request.urlopen(
+        "http://127.0.0.1:" + sys.argv[2] + "/metrics", timeout=5).read())
+' "$1" "$RCON_METRIC_PORT"
+}
+for i in $(seq 1 20); do
+	rcon_scrape "$SCRATCH/r0" && break
+	sleep 0.5
+done
+check "metrics: RCON up for the configured backend" \
+	grep -q "a2scache_rcon_up{ip=\"$IP_H\",port=\"$PORT_RCON\"} 1" "$SCRATCH/r0"
+check "metrics: one player IP in the allowlist" \
+	test "$(metric 'a2scache_player_allowlist_entries' "$SCRATCH/r0")" -eq 1
+
+# The RCON-listed client: every packet bypasses classification, cache and
+# rate limiting.
+snap_stats "$SCRATCH/s14"
+ip netns exec "$NS" python3 "$SCRIPT_DIR/client.py" burst "$IP_H:$PORT_UNKNOWN" 10 \
+	--source-ip "$IP_T"
+sleep 0.3
+snap_stats "$SCRATCH/s15"
+check "RCON: listed IP passed all 10 packets" \
+	test "$(delta "$SCRATCH/s14" "$SCRATCH/s15" passed_player)" -eq 10
+check "RCON: listed IP never entered A2S classification" \
+	test "$(delta "$SCRATCH/s14" "$SCRATCH/s15" unknown_key)" -eq 0
+check "RCON: listed IP was never rate limited" \
+	test "$(delta "$SCRATCH/s14" "$SCRATCH/s15" dropped_rate_ip)" -eq 0
+
+# A different source IP must still be classified and rate limited.
+snap_stats "$SCRATCH/s16"
+ip netns exec "$NS" python3 "$SCRIPT_DIR/client.py" burst "$IP_H:$PORT_UNKNOWN" 10 \
+	--source-ip "$IP_OTHER"
+sleep 0.3
+snap_stats "$SCRATCH/s17"
+check "RCON: other IP still classified as unknown_key" \
+	test "$(delta "$SCRATCH/s16" "$SCRATCH/s17" unknown_key)" -eq 10
+check "RCON: other IP still rate limited" \
+	test "$(delta "$SCRATCH/s16" "$SCRATCH/s17" dropped_rate_ip)" -ge 7
+check "RCON: other IP never bypassed" \
+	test "$(delta "$SCRATCH/s16" "$SCRATCH/s17" passed_player)" -eq 0
+
+# Stop RCON. The entry is not refreshed and must lapse after player_ttl_secs.
+kill "$RCON_FAKE_PID" 2>/dev/null || true
+RCON_FAKE_PID=""
+EXTRA_PIDS="$UNKNOWN_FAKE_PID"
+sleep 6
+rcon_scrape "$SCRATCH/r1"
+check "metrics: allowlist empty after RCON stopped and TTL lapsed" \
+	test "$(metric 'a2scache_player_allowlist_entries' "$SCRATCH/r1")" -eq 0
+snap_stats "$SCRATCH/s18"
+ip netns exec "$NS" python3 "$SCRIPT_DIR/client.py" burst "$IP_H:$PORT_UNKNOWN" 10 \
+	--source-ip "$IP_T"
+sleep 0.3
+snap_stats "$SCRATCH/s19"
+check "RCON: lapsed IP no longer bypasses (unknown_key == 10)" \
+	test "$(delta "$SCRATCH/s18" "$SCRATCH/s19" unknown_key)" -eq 10
+check "RCON: lapsed IP is rate limited again" \
+	test "$(delta "$SCRATCH/s18" "$SCRATCH/s19" dropped_rate_ip)" -ge 7
+check "RCON: no pass-through after lapse" \
+	test "$(delta "$SCRATCH/s18" "$SCRATCH/s19" passed_player)" -eq 0
 stop_daemon
 
 # ---------------------------------------------------------------------------

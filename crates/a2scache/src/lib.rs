@@ -2,6 +2,7 @@ pub mod bpf;
 pub mod daemon;
 pub mod metrics;
 pub mod query;
+pub mod rcon;
 
 use aya::include_bytes_aligned;
 use clap::ValueEnum;

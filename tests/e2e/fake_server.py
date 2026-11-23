@@ -17,8 +17,10 @@ runner can prove the BPF cache hid queries from the backend.
 """
 
 import argparse
-import struct
 import socket
+import socketserver
+import struct
+import threading
 
 
 def cstr(b: bytes) -> bytes:
@@ -55,6 +57,55 @@ def player_response(prefix: str, players: int) -> bytes:
     return out
 
 
+class RconHandler(socketserver.BaseRequestHandler):
+    """Minimal Source RCON responder: auth (type 3) + `status` (type 2)."""
+
+    def _recv_exact(self, n: int) -> bytes | None:
+        buf = b""
+        while len(buf) < n:
+            chunk = self.request.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    def _send(self, rid: int, typ: int, body: str) -> None:
+        payload = struct.pack("<ii", rid, typ) + body.encode() + b"\x00\x00"
+        self.request.sendall(struct.pack("<i", len(payload)) + payload)
+
+    def handle(self) -> None:
+        while True:
+            hdr = self._recv_exact(4)
+            if hdr is None:
+                return
+            size = struct.unpack("<i", hdr)[0]
+            if size < 10 or size > 65535:
+                return
+            rest = self._recv_exact(size)
+            if rest is None:
+                return
+            rid, typ = struct.unpack("<ii", rest[:8])
+            cmd = rest[8:].rstrip(b"\x00").decode("utf-8", "replace")
+            if typ == 3:  # SERVERDATA_AUTH
+                self._send(rid if cmd == self.server.rcon_password else -1, 2, "")
+            elif typ == 2:  # SERVERDATA_EXECCOMMAND
+                if cmd.strip().lower() == "status":
+                    # Real srcds emits a leading empty type-0 packet before
+                    # the status text, and an empty one at the end.
+                    self._send(rid, 0, "")
+                    self._send(rid, 0, self.server.status_text)
+                    self._send(rid, 0, "")  # terminating empty packet
+                else:
+                    self._send(rid, 0, "")
+            else:
+                self._send(rid, 0, "")
+
+
+class RconServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def fragments(dgram: bytes, chunk: int, frag_id: int) -> list[bytes]:
     total = (len(dgram) + chunk - 1) // chunk
     if total > 255:
@@ -89,6 +140,13 @@ def main() -> None:
     ap.add_argument(
         "--counter", required=True, help="file holding the served-answer count"
     )
+    ap.add_argument("--rcon-password", default=None, help="enable a fake RCON listener")
+    ap.add_argument(
+        "--rcon-port", type=int, default=0, help="RCON TCP port (default: --port)"
+    )
+    ap.add_argument(
+        "--rcon-player-ip", default=None, help="client IP to report in RCON status"
+    )
     args = ap.parse_args()
 
     challenge = 0xC0FFEE00 + args.port
@@ -107,6 +165,25 @@ def main() -> None:
         n = count() + 1
         with open(args.counter, "w") as f:
             f.write(str(n))
+
+    if args.rcon_password is not None:
+        rcon_port = args.rcon_port or args.port
+        rcon = RconServer((args.bind, rcon_port), RconHandler)
+        rcon.rcon_password = args.rcon_password
+        lines = [
+            f"hostname: {args.name}",
+            "version : 7676/24 7390",
+            "# userid name uniqueid connected ping loss state rate adr",
+        ]
+        if args.rcon_player_ip:
+            lines.append(
+                '# 42 "ConnectedPlayer" STEAM_0:1:999 00:05 20 0 active 30000 '
+                f"{args.rcon_player_ip}:27005"
+            )
+        lines.append("#end")
+        rcon.status_text = "\n".join(lines) + "\n"
+        threading.Thread(target=rcon.serve_forever, daemon=True).start()
+        print(f"fake RCON on {args.bind}:{rcon_port}", flush=True)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.bind, args.port))

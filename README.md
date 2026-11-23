@@ -14,7 +14,10 @@ unchallenged request → `S2C_CHALLENGE` → challenged request → payload
 timestamps), FE-fragment reassembly, in-skb reply rewrite with
 recomputed IP/UDP checksums
 - Token-bucket rate limiting per source IP + global, evaluated in the
-same program
+  same program
+- Connected-player allowlist: the daemon polls each server's RCON `status`
+  and writes connected players' IPs into a BPF map; their packets bypass
+  the program entirely (no cache rewrite, no rate limiting)
 - Written in Rust: `aya-ebpf` program, `aya` userspace; built hermetically
 with a nix flake; targets Linux kernels 6.x and 7.x (Ubuntu 24.04 /
 26.04), validated on a 7.0.11 liquorix kernel
@@ -54,6 +57,7 @@ Per-packet decisions (all counters exposed by `a2scache stats`):
 
 | condition                                                                  | verdict                                                                                      |
 | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| source IP is a connected player (RCON `status`, unexpired)                  | pass untouched, before all other logic (`passed_player`)                                     |
 | not Ethernet/IPv4/UDP or IP fragment                                       | pass (`non_a2s`)                                                                             |
 | `(dip, dport)` not a cached key                                            | pass (`unknown_key`)                                                                         |
 | per-IP or global token bucket empty                                        | drop (`dropped_rate_*`)                                                                      |
@@ -152,6 +156,8 @@ per_ip_capacity = 10000    # token bucket: per source IP (tokens = queries)
 per_ip_refill_per_s = 2000
 global_capacity = 200000   # token bucket: all sources combined
 global_refill_per_s = 50000
+rcon_interval_secs = 5     # poll each RCON-enabled server's `status`
+player_ttl_secs = 30       # how long a listed player IP stays allowlisted
 
 # [metrics]
 # listen = "127.0.0.1:9103"   # Prometheus /metrics endpoint (off unless set;
@@ -164,6 +170,9 @@ port = 27015
 # ttl_secs = 60               # per-instance TTL override (falls back to defaults)
 # interval_secs = 5           # per-instance refresh period override
 # timeout_ms = 1500           # per-instance dance timeout override
+# rcon_password = "..."       # enables connected-player allowlisting
+# rcon_interval_secs = 5      # per-instance RCON poll period override
+# player_ttl_secs = 30        # per-instance player-IP expiry override
 ```
 
 Notes:
@@ -214,6 +223,51 @@ satisfied by cache is free. Dropped packets are counted
 `TC_ACT_SHOT`. For a heavily queried public server raise the global
 refill; for a small LAN leave the defaults.
 
+## Connected-player allowlist (RCON)
+
+A2S responses do **not** carry player IPs, so the authoritative source is
+the game server's RCON `status` command. Set `rcon_password` on a
+`[[server]]` to enable polling for that instance:
+
+```toml
+[defaults]
+rcon_interval_secs = 5   # how often to poll each server's status
+player_ttl_secs = 30     # how long a player IP stays allowlisted
+
+[[server]]
+ip = "198.51.100.10"
+port = 27015
+rcon_password = "..."    # plaintext — keep /etc/a2scache.toml mode 0600
+```
+
+The daemon connects to the same `ip:port` over TCP, authenticates, reads
+`status`, and parses the `# userid … adr` table. Each client IP is written
+to the pinned `PLAYER_MAP` with an expiry (`CLOCK_MONOTONIC` ns, the same
+clock as `bpf_ktime_get_ns`) pushed into the future on every poll that
+still lists it. In the BPF program, a source IP with an unexpired entry
+gets `TC_ACT_OK` **before** any A2S parsing, cache synthesis/rewrite or
+token-bucket accounting, so all of that player's packets reach the server
+untouched. When the player disconnects the entry simply lapses after
+`player_ttl_secs` — no explicit deletion, and a transient RCON failure
+does not drop legitimate players.
+
+Notes:
+
+- `rcon_interval_secs` / `player_ttl_secs` may also be overridden per
+  `[[server]]`. Keep the TTL several times the poll interval.
+- The IP must be the one the BPF program sees as the packet source. If
+  there is NAT between the cache host and the game server, the address
+  in `status` will not match and the bypass will not apply.
+- RCON often listens on a different, explicitly bound address than the
+  wildcard-bound A2S socket (on tst-1 it is bound to the host's LAN IP,
+  not `127.0.0.1`). The daemon dials RCON at the backend's configured
+  `ip:port`, so use an `ip` where both A2S and RCON are reachable.
+- The password is stored in plaintext in the config; `just install`
+  installs `/etc/a2scache.toml` with mode `0600`.
+- Health is visible in the metrics endpoint (`a2scache_rcon_up`,
+  `a2scache_rcon_last_success_seconds`, `a2scache_player_allowlist_entries`)
+  and the daemon log.
+
 ## Stats
 
 `a2scache stats` (or `--json`): percpu counters aggregated across CPUs.
@@ -231,6 +285,7 @@ refill; for a small LAN leave the defaults.
 | `dropped_rewrite` / `dropped_rewrite_guard` / `_tail` / `_hdr` / `_payload` / `_redirect` | reply-rewrite failures (each stage counted)            |
 | `non_a2s`                                                                                 | non-Ethernet/IPv4/UDP or IP-fragmented frames (passed) |
 | `unknown_key`                                                                             | A2S for a `(dip, dport)` that is not cached (passed)   |
+| `passed_player`                                                                           | packets from an RCON-listed player, passed untouched  |
 
 
 ## Status
@@ -258,7 +313,7 @@ and the daemon runs without metrics.
 
 | metric | type | meaning |
 | --- | --- | --- |
-| `a2scache_bpf_events_total{stat}` | counter | the 18 `stats` verdict counters (`pass_through`, `served_info`, …), per-CPU aggregated; reset to zero when the program is re-attached (the exporter detects the drop and re-baselines) |
+| `a2scache_bpf_events_total{stat}` | counter | the 19 `stats` verdict counters (`pass_through`, `served_info`, `passed_player`, …), per-CPU aggregated; reset to zero when the program is re-attached (the exporter detects the drop and re-baselines) |
 | `a2scache_bpf_attached` | gauge | `1` if the pinned maps were readable on the last scrape |
 | `a2scache_cache_entries` / `a2scache_cache_capacity` | gauge | instances cached vs. the compile-time 4096 |
 | `a2scache_entry_{info,player,challenge}_age_seconds{ip,port}` | gauge | seconds since that half of the entry was last refreshed (`0` = never refreshed, or < 1 s) |
@@ -268,6 +323,9 @@ and the daemon runs without metrics.
 | `a2scache_backend_refreshes_total{ip,port,result}` | counter | refresh cycles; `result` = `success`\|`failure` |
 | `a2scache_backend_last_success_seconds{ip,port}` | gauge | Unix time of the last successful refresh (`0` = never) |
 | `a2scache_backend_last_refresh_latency_seconds{ip,port}` | gauge | wall time of the last completed refresh cycle |
+| `a2scache_rcon_up{ip,port}` | gauge | `1` if the last RCON `status` poll succeeded (RCON-enabled backends) |
+| `a2scache_rcon_last_success_seconds{ip,port}` | gauge | Unix time of the last successful RCON poll (`0` = never) |
+| `a2scache_player_allowlist_entries` | gauge | unexpired connected-player IPs currently in `PLAYER_MAP` |
 | `a2scache_daemon_uptime_seconds` / `a2scache_daemon_backends` | gauge | daemon wall time / configured `[[server]]` count |
 | `a2scache_build_info{version}` | gauge | always `1`, labelled with the daemon version |
 

@@ -21,6 +21,7 @@ pub const MAP_CONFIG: &str = "CONFIG_MAP";
 pub const MAP_CACHE: &str = "CACHE_MAP";
 pub const MAP_RATE_IP: &str = "RATE_IP_MAP";
 pub const MAP_RATE_GLOBAL: &str = "RATE_GLOBAL_MAP";
+pub const MAP_PLAYERS: &str = "PLAYER_MAP";
 pub const MAP_STATS: &str = "STATS_MAP";
 
 const MAPS: &[&str] = &[
@@ -28,6 +29,7 @@ const MAPS: &[&str] = &[
     MAP_CACHE,
     MAP_RATE_IP,
     MAP_RATE_GLOBAL,
+    MAP_PLAYERS,
     MAP_STATS,
 ];
 
@@ -38,6 +40,7 @@ const PINS: &[&str] = &[
     MAP_CACHE,
     MAP_RATE_IP,
     MAP_RATE_GLOBAL,
+    MAP_PLAYERS,
     MAP_STATS,
 ];
 
@@ -60,6 +63,7 @@ pub const STATS_NAMES: [&str; stats::COUNT] = [
     "dropped_rewrite_hdr",
     "dropped_rewrite_payload",
     "dropped_rewrite_redirect",
+    "passed_player",
 ];
 
 pub fn pin_path(pin_dir: &Path, name: &str) -> PathBuf {
@@ -468,6 +472,31 @@ pub fn cache_entries(pin_dir: &Path) -> Result<Vec<(u64, CacheEntry)>> {
     for kv in cache.iter() {
         let (key, entry) = kv?;
         out.push((key, entry));
+    }
+    Ok(out)
+}
+
+/// Pinned connected-player allowlist: source IPv4 (host order, as in the
+/// BPF program) → CLOCK_MONOTONIC expiry in nanoseconds.
+pub type PlayerMap = HashMap<MapData, u32, u64>;
+
+/// Open the pinned `PLAYER_MAP` for writing (RCON poller) or reading.
+pub fn open_player_map(pin_dir: &Path) -> Result<PlayerMap> {
+    let data = MapData::from_pin(pin_path(pin_dir, MAP_PLAYERS)).map_err(|e| {
+        Error::Bad(format!(
+            "cannot open {}: {e} (is the program attached? run `a2scache attach <iface>`)",
+            pin_path(pin_dir, MAP_PLAYERS).display()
+        ))
+    })?;
+    Ok(Map::from_map_data(data)?.try_into()?)
+}
+
+/// Snapshot of `PLAYER_MAP`: `(ip, expiry)` pairs, in map iteration order.
+pub fn player_entries(pin_dir: &Path) -> Result<Vec<(u32, u64)>> {
+    let map = open_player_map(pin_dir)?;
+    let mut out = Vec::new();
+    for kv in map.iter() {
+        out.push(kv?);
     }
     Ok(out)
 }

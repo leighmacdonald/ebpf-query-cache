@@ -386,7 +386,10 @@ pub mod stats {
     pub const DROPPED_REWRITE_HDR: u32 = 15;
     pub const DROPPED_REWRITE_PAYLOAD: u32 = 16;
     pub const DROPPED_REWRITE_REDIRECT: u32 = 17;
-    pub const COUNT: usize = 18;
+    /// Packet from a connected player's IP, passed straight through without
+    /// A2S classification, cache rewriting or rate limiting.
+    pub const PASSED_PLAYER: u32 = 18;
+    pub const COUNT: usize = 19;
 }
 
 const _: () = {

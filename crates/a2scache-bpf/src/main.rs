@@ -57,6 +57,15 @@ static RATE_IP_MAP: HashMap<u32, RateEntry> = HashMap::<u32, RateEntry>::with_ma
 #[map]
 static RATE_GLOBAL_MAP: Array<RateEntry> = Array::<RateEntry>::with_max_entries(1, 0);
 
+/// Connected-player allowlist, populated by the daemon from RCON `status`.
+/// Key: source IPv4 in the same host-order form `RATE_IP_MAP` uses (the
+/// daemon writes `Ipv4Addr::to_bits()`, which is `u32::from_be_bytes(octets)`).
+/// Value: expiry in `bpf_ktime_get_ns()` / CLOCK_MONOTONIC nanoseconds. The
+/// daemon refreshes the expiry on every poll that still sees the player, so
+/// a disconnect lapses on its own even if the daemon stops running.
+#[map]
+static PLAYER_MAP: HashMap<u32, u64> = HashMap::<u32, u64>::with_max_entries(65536, 0);
+
 #[map]
 static STATS_MAP: PerCpuArray<u64> = PerCpuArray::<u64>::with_max_entries(stats::COUNT as u32, 0);
 
@@ -105,6 +114,20 @@ fn a2scache_ingress(ctx: TcContext) -> i32 {
         || ip[9] != IPPROTO_UDP
     {
         inc_stat(stats::NON_A2S);
+        return TC_ACT_OK;
+    }
+
+    // Authoritative connected-player allowlist (RCON `status` → PLAYER_MAP).
+    // An IP the server reports as having a player connected is trusted in
+    // full: pass the frame straight through before any A2S classification,
+    // cache synthesis/rewrite or rate limiting. Non-A2S game traffic would
+    // pass anyway; this matters for that player's A2S queries, which would
+    // otherwise be synthesized or dropped by a drained token bucket.
+    let ip_src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
+    if let Some(expiry) = unsafe { PLAYER_MAP.get(&ip_src) }
+        && unsafe { bpf_ktime_get_ns() } < *expiry
+    {
+        inc_stat(stats::PASSED_PLAYER);
         return TC_ACT_OK;
     }
 
@@ -178,7 +201,6 @@ fn a2scache_ingress(ctx: TcContext) -> i32 {
     };
 
     let ip_dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
-    let ip_src = u32::from_be_bytes([ip[12], ip[13], ip[14], ip[15]]);
     let dport = u16::from_be_bytes([udp[2], udp[3]]);
 
     let key = cache_key(ip_dst, dport);

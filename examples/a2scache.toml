@@ -27,6 +27,19 @@ per_ip_refill_per_s = 2000
 global_capacity = 200000
 global_refill_per_s = 50000
 
+# Connected-player allowlist (RCON). Set `rcon_password` on a [[server]] to
+# poll its `status` and add every connected player's IP to the BPF allowlist:
+# all packets from those IPs then pass through untouched (no cache rewrite,
+# no rate limiting). RCON passwords are stored in plaintext — keep this file
+# root-only (mode 0600).
+#
+# How often to poll each RCON-enabled server (seconds).
+rcon_interval_secs = 5
+# How long a player IP stays allowed after it last appeared in `status`.
+# Should be several times rcon_interval_secs so a transient poll failure
+# does not drop legitimate players.
+player_ttl_secs = 30
+
 # [metrics]
 # # Listen address for a Prometheus /metrics endpoint. The endpoint is
 # # OFF unless set here or via `a2scache serve --metrics-listen` (the
@@ -63,6 +76,11 @@ port = 27015
 # ttl_secs = 60
 # interval_secs = 5
 # timeout_ms = 1500
+# Enables RCON polling for this instance. The daemon connects to ip:port,
+# authenticates, and reads `status` to learn connected player IPs.
+# rcon_password = "change-me"
+# rcon_interval_secs = 5
+# player_ttl_secs = 30
 
 # A low-population instance: refreshed less often, kept warm longer.
 [[server]]

@@ -49,6 +49,10 @@ pub struct BackendState {
     pub last_success_unix: i64,
     /// Wall time of the last completed refresh cycle, success or failure.
     pub last_refresh: Duration,
+    /// Last RCON `status` poll succeeded (RCON-enabled backends only).
+    pub rcon_up: bool,
+    /// Unix seconds of the last successful RCON poll (0 = never).
+    pub rcon_last_success_unix: i64,
 }
 
 /// Shared backend-health table: `ip:port` label → state.
@@ -76,6 +80,9 @@ pub struct Families {
     pub backend_refreshes: IntCounterVec,
     pub backend_last_success: IntGaugeVec,
     pub backend_last_refresh_latency: GaugeVec,
+    pub rcon_up: IntGaugeVec,
+    pub rcon_last_success: IntGaugeVec,
+    pub player_allowlist: IntGauge,
     pub daemon_uptime: IntGauge,
     pub daemon_backends: IntGauge,
     pub bpf_attached: IntGauge,
@@ -107,7 +114,7 @@ fn register<T: prometheus_exporter::prometheus::core::Collector + 'static>(
 }
 
 /// Register every family on `reg` and pre-create the series that exist
-/// for the whole daemon lifetime: the 18 BPF event counters, and — per
+/// for the whole daemon lifetime: the 19 BPF event counters, and — per
 /// configured backend — the refresh-result counters and the up/latency/
 /// last-success gauges (an idle backend reads 0 from the first scrape).
 /// Series for cache entries appear on first scrape (entries are only
@@ -244,6 +251,33 @@ pub fn register_all(reg: &Registry, backends: &[Backend]) -> Result<Families> {
     .map_err(bad)?;
     register(reg, backend_last_refresh_latency.clone())?;
 
+    let rcon_up = IntGaugeVec::new(
+        Opts::new(
+            "a2scache_rcon_up",
+            "1 if the last RCON status poll for this backend succeeded.",
+        ),
+        &["ip", "port"],
+    )
+    .map_err(bad)?;
+    register(reg, rcon_up.clone())?;
+
+    let rcon_last_success = IntGaugeVec::new(
+        Opts::new(
+            "a2scache_rcon_last_success_seconds",
+            "Unix time of the last successful RCON poll (0 = never).",
+        ),
+        &["ip", "port"],
+    )
+    .map_err(bad)?;
+    register(reg, rcon_last_success.clone())?;
+
+    let player_allowlist = IntGauge::new(
+        "a2scache_player_allowlist_entries",
+        "Connected player IPs currently in the BPF pass-through allowlist.",
+    )
+    .map_err(bad)?;
+    register(reg, player_allowlist.clone())?;
+
     // Pre-create the lifetime series so they read 0 from the first scrape.
     for name in bpf::STATS_NAMES {
         events.get_metric_with_label_values(&[name]).map_err(bad)?;
@@ -261,6 +295,10 @@ pub fn register_all(reg: &Registry, backends: &[Backend]) -> Result<Families> {
         backend_up.with_label_values(&[&ip, &port]);
         backend_last_success.with_label_values(&[&ip, &port]);
         backend_last_refresh_latency.with_label_values(&[&ip, &port]);
+        if b.rcon.is_some() {
+            rcon_up.with_label_values(&[&ip, &port]);
+            rcon_last_success.with_label_values(&[&ip, &port]);
+        }
     }
 
     // Static gauges.
@@ -284,6 +322,9 @@ pub fn register_all(reg: &Registry, backends: &[Backend]) -> Result<Families> {
         backend_refreshes,
         backend_last_success,
         backend_last_refresh_latency,
+        rcon_up,
+        rcon_last_success,
+        player_allowlist,
         daemon_uptime,
         daemon_backends,
         bpf_attached,
@@ -369,6 +410,12 @@ fn apply_backends(
         f.backend_last_refresh_latency
             .with_label_values(&l)
             .set(s.last_refresh.as_secs_f64());
+        if b.rcon.is_some() {
+            f.rcon_up.with_label_values(&l).set(s.rcon_up as i64);
+            f.rcon_last_success
+                .with_label_values(&l)
+                .set(s.rcon_last_success_unix);
+        }
         apply_counter(
             &f.backend_refreshes
                 .with_label_values(&[l[0], l[1], "success"]),
@@ -421,6 +468,16 @@ pub fn update(
         for (key, e) in &entries {
             set_entry(f, *key, e, now);
         }
+    }
+
+    if let Ok(entries) = bpf::player_entries(pin_dir)
+        && let Ok(now) = bpf::now_ns()
+    {
+        // Count only unexpired entries: the daemon refreshes expiries on
+        // each poll, so a stale row means a player who has disconnected
+        // (or whose server is no longer reachable).
+        let live = entries.iter().filter(|(_, expiry)| *expiry > now).count();
+        f.player_allowlist.set(live as i64);
     }
 
     apply_backends(f, backends, states, st);
@@ -496,6 +553,7 @@ mod tests {
             ttl_ns: 30_000_000_000,
             interval: Duration::from_secs(10),
             timeout: Duration::from_millis(2000),
+            rcon: None,
         }
     }
 
@@ -567,6 +625,7 @@ mod tests {
                 refreshes_failure: 1,
                 last_success_unix: 1_760_000_000,
                 last_refresh: Duration::from_millis(812),
+                ..Default::default()
             },
         );
         apply_backends(&f, &backends, &states, &mut st);

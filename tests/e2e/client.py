@@ -104,6 +104,9 @@ def main() -> None:
     ap.add_argument("--name-prefix", default=None)
     ap.add_argument("--timeout", type=float, default=5.0)
     ap.add_argument(
+        "--source-ip", default=None, help="bind the burst socket to this source IP"
+    )
+    ap.add_argument(
         "--hex-out",
         default=None,
         help="write the final response as hex to this file (for byte comparisons)",
@@ -121,6 +124,8 @@ def main() -> None:
         if n <= 0:
             fail("burst count must be > 0")
         s = new_sock()
+        if args.source_ip:
+            s.bind((args.source_ip, 0))
         req = build_info()
         for _ in range(n):
             s.sendto(req, target)
