@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,10 +50,22 @@ pub struct BackendState {
     pub last_success_unix: i64,
     /// Wall time of the last completed refresh cycle, success or failure.
     pub last_refresh: Duration,
+    /// Refreshes started by the normal interval timer.
+    pub triggers_interval: u64,
+    /// Refreshes started early by a plugin event from the control endpoint.
+    pub triggers_plugin: u64,
 }
 
 /// Shared backend-health table: `ip:port` label → state.
 pub type BackendStates = Arc<Mutex<HashMap<String, BackendState>>>;
+
+/// Whether the localhost plugin control endpoint is listening. Set by
+/// `control::start`, read on every scrape by [`update`].
+pub type ControlUp = Arc<AtomicBool>;
+
+pub fn new_control_up() -> ControlUp {
+    Arc::new(AtomicBool::new(false))
+}
 
 /// An empty table (every backend reads as down until its first refresh).
 pub fn new_backend_states() -> BackendStates {
@@ -74,6 +87,8 @@ pub struct Families {
     pub entry_ttl: IntGaugeVec,
     pub backend_up: IntGaugeVec,
     pub backend_refreshes: IntCounterVec,
+    pub refresh_triggers: IntCounterVec,
+    pub control_up: IntGauge,
     pub backend_last_success: IntGaugeVec,
     pub backend_last_refresh_latency: GaugeVec,
     pub daemon_uptime: IntGauge,
@@ -92,6 +107,8 @@ pub struct UpdaterState {
     last_stats: [u64; stats::COUNT],
     last_success: HashMap<String, u64>,
     last_failure: HashMap<String, u64>,
+    last_trigger_interval: HashMap<String, u64>,
+    last_trigger_plugin: HashMap<String, u64>,
     attached: bool,
 }
 
@@ -223,6 +240,24 @@ pub fn register_all(reg: &Registry, backends: &[Backend]) -> Result<Families> {
     .map_err(bad)?;
     register(reg, backend_refreshes.clone())?;
 
+    let refresh_triggers = IntCounterVec::new(
+        Opts::new(
+            "a2scache_refresh_triggers_total",
+            "Refresh cycles per backend, split by what started them: \
+             interval timer or plugin control event.",
+        ),
+        &["ip", "port", "reason"],
+    )
+    .map_err(bad)?;
+    register(reg, refresh_triggers.clone())?;
+
+    let control_up = IntGauge::new(
+        "a2scache_control_up",
+        "1 if the localhost plugin control endpoint is listening.",
+    )
+    .map_err(bad)?;
+    register(reg, control_up.clone())?;
+
     let backend_last_success = IntGaugeVec::new(
         Opts::new(
             "a2scache_backend_last_success_seconds",
@@ -256,6 +291,11 @@ pub fn register_all(reg: &Registry, backends: &[Backend]) -> Result<Families> {
                 .get_metric_with_label_values(&[&ip, &port, result])
                 .map_err(bad)?;
         }
+        for reason in ["interval", "plugin"] {
+            refresh_triggers
+                .get_metric_with_label_values(&[&ip, &port, reason])
+                .map_err(bad)?;
+        }
         // Pre-create the per-backend gauges too, so an idle backend
         // reads 0 from the first scrape.
         backend_up.with_label_values(&[&ip, &port]);
@@ -282,6 +322,8 @@ pub fn register_all(reg: &Registry, backends: &[Backend]) -> Result<Families> {
         entry_ttl,
         backend_up,
         backend_refreshes,
+        refresh_triggers,
+        control_up,
         backend_last_success,
         backend_last_refresh_latency,
         daemon_uptime,
@@ -381,6 +423,18 @@ fn apply_backends(
             st.last_failure.entry(b.label.clone()).or_insert(0),
             s.refreshes_failure,
         );
+        apply_counter(
+            &f.refresh_triggers
+                .with_label_values(&[l[0], l[1], "interval"]),
+            st.last_trigger_interval.entry(b.label.clone()).or_insert(0),
+            s.triggers_interval,
+        );
+        apply_counter(
+            &f.refresh_triggers
+                .with_label_values(&[l[0], l[1], "plugin"]),
+            st.last_trigger_plugin.entry(b.label.clone()).or_insert(0),
+            s.triggers_plugin,
+        );
     }
 }
 
@@ -394,9 +448,11 @@ pub fn update(
     backends: &[Backend],
     states: &Mutex<HashMap<String, BackendState>>,
     st: &mut UpdaterState,
+    control_up: &ControlUp,
     uptime: Duration,
 ) {
     f.daemon_uptime.set(uptime.as_secs() as i64);
+    f.control_up.set(control_up.load(Ordering::SeqCst) as i64);
 
     let attached = match bpf::stats(pin_dir) {
         Ok(totals) => {
@@ -439,6 +495,7 @@ pub fn start(
     pin_dir: PathBuf,
     backends: Vec<Backend>,
     states: BackendStates,
+    control_up: ControlUp,
 ) -> bool {
     let reg = Registry::new();
     let families = match register_all(&reg, &backends) {
@@ -473,6 +530,7 @@ pub fn start(
                 &backends,
                 &states,
                 &mut st,
+                &control_up,
                 started.elapsed(),
             );
         }
@@ -567,12 +625,15 @@ mod tests {
                 refreshes_failure: 1,
                 last_success_unix: 1_760_000_000,
                 last_refresh: Duration::from_millis(812),
+                triggers_interval: 3,
+                triggers_plugin: 1,
             },
         );
         apply_backends(&f, &backends, &states, &mut st);
 
         f.daemon_uptime.set(42);
         f.bpf_attached.set(1);
+        f.control_up.set(1);
 
         let mut out = String::new();
         TextEncoder::new()
@@ -619,10 +680,20 @@ mod tests {
         assert!(out.contains(
             "a2scache_backend_last_refresh_latency_seconds{ip=\"10.0.0.1\",port=\"27015\"} 0.812"
         ));
+        assert!(out.contains(
+            "a2scache_refresh_triggers_total{ip=\"10.0.0.1\",port=\"27015\",reason=\"interval\"} 3"
+        ));
+        assert!(out.contains(
+            "a2scache_refresh_triggers_total{ip=\"10.0.0.1\",port=\"27015\",reason=\"plugin\"} 1"
+        ));
+        assert!(out.contains(
+            "a2scache_refresh_triggers_total{ip=\"10.0.0.2\",port=\"27025\",reason=\"plugin\"} 0"
+        ));
 
         // Scalars.
         assert!(out.contains("a2scache_daemon_uptime_seconds 42"));
         assert!(out.contains("a2scache_daemon_backends 2"));
+        assert!(out.contains("a2scache_control_up 1"));
         assert!(out.contains(&format!("a2scache_cache_capacity {CACHE_MAX_ENTRIES}")));
         assert!(out.contains(&format!(
             "a2scache_build_info{{version=\"{}\"}} 1",
@@ -640,11 +711,13 @@ mod tests {
         let f = register_all(&reg, &backends).unwrap();
         let mut st = UpdaterState::default();
         let states = Mutex::new(HashMap::new());
+        let control_up = new_control_up();
         for up in [Duration::from_secs(42), Duration::from_secs(43)] {
-            update(&f, &dir, &backends, &states, &mut st, up);
+            update(&f, &dir, &backends, &states, &mut st, &control_up, up);
         }
         // No panic, no pins: attached reads 0 and the gauges stay put.
         assert_eq!(f.bpf_attached.get(), 0);
+        assert_eq!(f.control_up.get(), 0);
         assert_eq!(f.cache_entries.get(), 0);
         assert_eq!(f.daemon_uptime.get(), 43);
         let _ = std::fs::remove_dir(&dir);

@@ -15,6 +15,8 @@
 #      from cache simultaneously; `status` reports count/capacity + names
 #   9. prometheus /metrics endpoint: scrape the daemon, check families +
 #      backend health, and watch a BPF counter advance across two scrapes
+#   10. plugin control endpoint: a POST from the SourceMod/SteamWorks plugin
+#      triggers an immediate cache refresh (no pass-through, no stale window)
 #
 # Requires: root (CAP_BPF/CAP_NET_ADMIN), kernel >= 5.2 (BTF + netlink
 # clsact attach), python3, and a mounted bpffs at /sys/fs/bpf (pins).
@@ -632,6 +634,126 @@ scrape "$SCRATCH/m2"
 S2=$(metric 'a2scache_bpf_events_total{stat="served_info"}' "$SCRATCH/m2")
 check "metrics: served_info counter advanced by exactly one cache hit" \
 	test "$S2" -eq $((S1 + 1))
+stop_daemon
+
+# ---------------------------------------------------------------------------
+echo
+echo "== 10. plugin control event triggers an immediate cache refresh"
+# One scale fake server is still alive from scenario 8. Configure a daemon
+# with a 60s interval so *only* a plugin event can cause a refresh during
+# this scenario, and keep metrics on to check the new families.
+free_port() {
+	python3 -c '
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+'
+}
+CONTROL_PORT=$(free_port)
+C10_METRIC_PORT=$(free_port)
+CTRL_PORT=${SCALE_PORTS[0]}
+
+{
+	echo '[bpf]'
+	echo "pin_dir = \"$PINS\""
+	echo '[control]'
+	echo "listen = \"127.0.0.1:$CONTROL_PORT\""
+	echo '[metrics]'
+	echo "listen = \"127.0.0.1:$C10_METRIC_PORT\""
+	echo '[defaults]'
+	echo 'ttl_secs = 30'
+	echo 'interval_secs = 60'
+	echo 'timeout_ms = 1000'
+	echo '[[server]]'
+	echo "ip = \"$IP_H\""
+	echo "port = $CTRL_PORT"
+} >"$SCRATCH/daemon-control.toml"
+"$BIN" serve --config "$SCRATCH/daemon-control.toml" >"$SCRATCH/daemon-control.log" 2>&1 &
+DAEMON_PID=$!
+wait_warm 1 "$SCRATCH/daemon-control.log"
+
+for i in $(seq 1 40); do
+	grep -q 'control: listening' "$SCRATCH/daemon-control.log" && break
+	sleep 0.2
+done
+check "control: endpoint listening on loopback" \
+	grep -q 'control: listening' "$SCRATCH/daemon-control.log"
+
+post_event() {
+	python3 -c '
+import sys, urllib.request, urllib.parse, urllib.error
+data = urllib.parse.urlencode({"port": sys.argv[2], "reason": sys.argv[3]}).encode()
+try:
+    r = urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1] + "/event", data=data, timeout=3)
+    print(r.status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+' "$1" "$2" "$3"
+}
+
+C10_CNT=$(cnt "${SCALE_COUNTERS[0]}")
+snap_stats "$SCRATCH/c10-s1"
+
+post_event "$CONTROL_PORT" "$CTRL_PORT" join >"$SCRATCH/c10-post"
+check "control: plugin join event accepted (HTTP 200)" \
+	grep -q '^200$' "$SCRATCH/c10-post"
+
+for i in $(seq 1 50); do
+	grep -q '(via plugin)' "$SCRATCH/daemon-control.log" && break
+	sleep 0.2
+done
+check "control: refresh actually ran via the plugin trigger" \
+	grep -q '(via plugin)' "$SCRATCH/daemon-control.log"
+check "control: backend refetched once (INFO + PLAYER, counter +2)" \
+	test "$(cnt "${SCALE_COUNTERS[0]}")" -eq $((C10_CNT + 2))
+
+# The refreshed entry must still be served entirely in BPF.
+snap_stats "$SCRATCH/c10-s2"
+check_client "control: cache hit after the plugin-triggered refresh" \
+	info "$IP_H:$CTRL_PORT" --expect-name "Scale${NAMES[0]}" \
+	--players-count $((3))
+snap_stats "$SCRATCH/c10-s3"
+check "control: no pass-through during the cached query" \
+	test "$(delta "$SCRATCH/c10-s2" "$SCRATCH/c10-s3" pass_through)" -eq 0
+check "control: served_info advanced by exactly one" \
+	test "$(delta "$SCRATCH/c10-s2" "$SCRATCH/c10-s3" served_info)" -eq 1
+
+# Unknown ports are rejected; a map-change event triggers a second refresh.
+post_event "$CONTROL_PORT" 65534 join >"$SCRATCH/c10-bad"
+check "control: unknown game port rejected (HTTP 400)" \
+	grep -q '^400$' "$SCRATCH/c10-bad"
+
+C10_CNT2=$(cnt "${SCALE_COUNTERS[0]}")
+post_event "$CONTROL_PORT" "$CTRL_PORT" map >"$SCRATCH/c10-post2"
+check "control: map-change event accepted (HTTP 200)" \
+	grep -q '^200$' "$SCRATCH/c10-post2"
+for i in $(seq 1 50); do
+	[ "$(cnt "${SCALE_COUNTERS[0]}")" -ge $((C10_CNT2 + 2)) ] && break
+	sleep 0.2
+done
+check "control: map change triggered a second refetch" \
+	test "$(cnt "${SCALE_COUNTERS[0]}")" -eq $((C10_CNT2 + 2))
+
+# Metrics expose the endpoint state and how the refreshes were triggered.
+scrape10() {
+	python3 -c '
+import sys, urllib.request
+with open(sys.argv[1], "wb") as f:
+    f.write(urllib.request.urlopen(
+        "http://127.0.0.1:" + sys.argv[2] + "/metrics", timeout=5).read())
+' "$1" "$C10_METRIC_PORT"
+}
+for i in $(seq 1 30); do
+	if scrape10 "$SCRATCH/c10-m"; then break; fi
+	sleep 0.2
+done
+check "control: metrics endpoint up" test -s "$SCRATCH/c10-m"
+check "control: a2scache_control_up == 1" \
+	test "$(metric 'a2scache_control_up' "$SCRATCH/c10-m")" -eq 1
+check "control: plugin refresh trigger counted" \
+	test "$(metric "a2scache_refresh_triggers_total{ip=\"$IP_H\",port=\"$CTRL_PORT\",reason=\"plugin\"}" "$SCRATCH/c10-m")" -ge 2
 stop_daemon
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 pub mod bpf;
+pub mod control;
 pub mod daemon;
 pub mod metrics;
 pub mod query;

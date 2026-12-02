@@ -27,6 +27,13 @@ per_ip_refill_per_s = 2000
 global_capacity = 200000
 global_refill_per_s = 50000
 
+# [control]
+# # Local HTTP endpoint the SourceMod/SteamWorks plugin posts join/leave/map
+# # events to. Loopback-only, no authentication; the default is already
+# # 127.0.0.1:27299. `a2scache serve --control-listen ADDR` wins over this.
+# # A bind failure only disables plugin events (interval refresh continues).
+# listen = "127.0.0.1:27299"
+
 # [metrics]
 # # Listen address for a Prometheus /metrics endpoint. The endpoint is
 # # OFF unless set here or via `a2scache serve --metrics-listen` (the
