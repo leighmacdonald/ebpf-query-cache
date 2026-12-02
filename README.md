@@ -210,7 +210,7 @@ Notes:
 
 A2S has no "player joined" packet — the query stream cannot reveal a roster
 change — so an in-BPF heuristic cannot detect one. The authoritative signal
-comes from the game server itself. `sourcemod/a2scache_invalidate.sp` uses
+comes from the game server itself. `sourcemod/scripting/a2scache_invalidate.sp` uses
 the **SteamWorks extension** to POST a tiny form to the daemon's `[control]`
 endpoint on `OnClientPutInServer`, `OnClientDisconnect` and `OnMapStart`:
 

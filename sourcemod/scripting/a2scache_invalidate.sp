@@ -65,7 +65,7 @@ public void OnClientDisconnect(int client)
 	}
 }
 
-public void OnMapStart(const char[] map)
+public void OnMapStart()
 {
 	// Cached INFO carries the map name, and the player list resets.
 	Notify("map");
