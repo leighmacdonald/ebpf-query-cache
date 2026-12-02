@@ -17,7 +17,8 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,17 +31,22 @@ use aya::maps::{Array, HashMap, Map, MapData};
 use serde::Deserialize;
 
 use crate::bpf;
+use crate::control::{self, ControlBackend};
 use crate::metrics;
 use crate::{Error, Result};
 
-/// Set once SIGTERM/SIGINT arrives; all threads poll it.
-static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+/// Set once SIGTERM/SIGINT arrives; all threads poll it (the control
+/// listener lives in a separate module and shares it).
+pub(crate) static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 const MAX_DGRAM: usize = 65535;
 /// Cap on challenge round-trips per query so a wedged server cannot spin us.
 const MAX_RECHALLENGE: u32 = 3;
 /// Sleep granularity while waiting out the refresh interval.
 const SLEEP_STEP: Duration = Duration::from_millis(250);
+/// After a plugin event, wait this long before refetching so the game
+/// server's A2S state has caught up with the join/leave/map change.
+const EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------
 // TOML config
@@ -55,8 +61,31 @@ pub struct FileConfig {
     pub defaults: DefaultsSection,
     #[serde(default)]
     pub metrics: MetricsSection,
+    /// Plugin event endpoint (loopback HTTP; no auth).
+    #[serde(default)]
+    pub control: ControlSection,
     #[serde(default)]
     pub server: Vec<ServerSection>,
+}
+
+/// Local HTTP endpoint the SourceMod/SteamWorks plugin POSTs events to.
+#[derive(Debug, Deserialize)]
+pub struct ControlSection {
+    /// Listen address, e.g. `127.0.0.1:27299` (the default).
+    #[serde(default = "default_control_listen")]
+    pub listen: String,
+}
+
+impl Default for ControlSection {
+    fn default() -> Self {
+        Self {
+            listen: default_control_listen(),
+        }
+    }
+}
+
+fn default_control_listen() -> String {
+    control::DEFAULT_LISTEN.into()
 }
 
 /// Optional Prometheus endpoint; the whole section may be omitted, which
@@ -634,10 +663,16 @@ fn unix_now() -> i64 {
 /// wedged backend (or map hiccup) never kills the daemon. The per-instance
 /// TTL/interval/timeout come from `backend`, not the global defaults. Every
 /// completed cycle records its outcome in the shared [`metrics`] state.
-fn backend_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStates) {
+fn backend_loop(
+    pin_dir: PathBuf,
+    backend: Backend,
+    states: metrics::BackendStates,
+    signal: Arc<AtomicU64>,
+) {
     let key = cache_key(u32::from(backend.ip), backend.port);
     let timeout = backend.timeout;
     let interval = backend.interval;
+    let mut triggered_by_plugin = false;
     log::info!(
         "[{}] watching (ttl {}s, interval {}s)",
         backend.label,
@@ -676,11 +711,16 @@ fn backend_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStat
             let entry = merge_entry(&old, &data, now, backend.ttl_ns);
             cache.insert(key, entry, 0)?;
             log::info!(
-                "[{}] refreshed: challenge {} info={}B player={}B",
+                "[{}] refreshed: challenge {} info={}B player={}B (via {})",
                 backend.label,
                 entry.challenge,
                 entry.info_len,
-                entry.player_len
+                entry.player_len,
+                if triggered_by_plugin {
+                    "plugin"
+                } else {
+                    "interval"
+                }
             );
             Ok(())
         })();
@@ -696,6 +736,11 @@ fn backend_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStat
             } else {
                 s.refreshes_failure += 1;
             }
+            if triggered_by_plugin {
+                s.triggers_plugin += 1;
+            } else {
+                s.triggers_interval += 1;
+            }
             s.last_refresh = started.elapsed();
         }
         if let Err(e) = cycle {
@@ -705,10 +750,31 @@ fn backend_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStat
                 interval.as_secs()
             );
         }
+        triggered_by_plugin = false;
 
-        if sleep_shutdown(interval) {
+        // Wait either for the normal interval or for a plugin event. The
+        // generation is captured *after* the refresh so an event that
+        // arrived during the dance is still honoured.
+        let seen = signal.load(Ordering::SeqCst);
+        let deadline = Instant::now() + interval;
+        while signal.load(Ordering::SeqCst) == seen
+            && Instant::now() < deadline
+            && !SHUTDOWN.load(Ordering::SeqCst)
+        {
+            thread::sleep(SLEEP_STEP.min(deadline.saturating_duration_since(Instant::now())));
+        }
+        if SHUTDOWN.load(Ordering::SeqCst) {
             break;
         }
+        if signal.load(Ordering::SeqCst) == seen {
+            continue; // plain interval tick
+        }
+        // Let the server's A2S state settle, then coalesce every event that
+        // arrived meanwhile into one refetch.
+        if sleep_shutdown(EVENT_DEBOUNCE) {
+            break;
+        }
+        triggered_by_plugin = true;
     }
     log::info!("[{}] stopped", backend.label);
 }
@@ -717,11 +783,13 @@ fn backend_loop(pin_dir: PathBuf, backend: Backend, states: metrics::BackendStat
 ///
 /// `metrics_listen` is the resolved `/metrics` listen address (the CLI
 /// flag already wins over the config's `[metrics] listen`); `None` runs
-/// without an endpoint.
+/// without an endpoint. `control_listen` is the plugin event endpoint,
+/// likewise flag-over-config, defaulting to `127.0.0.1:27299`.
 pub fn serve(
     config_path: &Path,
     pin_dir_override: Option<&Path>,
     metrics_listen: Option<SocketAddr>,
+    control_listen: Option<SocketAddr>,
 ) -> Result<()> {
     let (cfg, backends) = load_config(config_path)?;
     log::info!(
@@ -756,22 +824,48 @@ pub fn serve(
             .transpose()?,
     };
 
+    // The CLI flag takes precedence over the config's [control] listen.
+    let control_listen = match control_listen {
+        Some(addr) => addr,
+        None => cfg
+            .control
+            .listen
+            .parse()
+            .map_err(|_| Error::Addr(cfg.control.listen.clone()))?,
+    };
+
     let states = metrics::new_backend_states();
+    let control_up = metrics::new_control_up();
     let mut handles = Vec::with_capacity(backends.len());
+    let mut control_backends = Vec::with_capacity(backends.len());
     for b in &backends {
         let pin_dir = pin_dir.clone();
         let backend = b.clone();
         let states = states.clone();
+        let signal = Arc::new(AtomicU64::new(0));
+        control_backends.push(ControlBackend {
+            ip: b.ip,
+            port: b.port,
+            label: b.label.clone(),
+            signal: signal.clone(),
+        });
         handles.push(thread::spawn(move || {
-            backend_loop(pin_dir, backend, states)
+            backend_loop(pin_dir, backend, states, signal)
         }));
+    }
+
+    if let Err(e) = control::start(control_listen, control_backends, control_up.clone()) {
+        log::warn!(
+            "control: cannot listen on {control_listen}: {e}; plugin events disabled \
+             (interval refresh still active)"
+        );
     }
 
     if let Some(addr) = metrics_listen {
         // The updater thread owns the exporter for the process lifetime;
         // a bind failure logs inside start() and the daemon runs on
         // without metrics.
-        metrics::start(addr, pin_dir.clone(), backends, states);
+        metrics::start(addr, pin_dir.clone(), backends, states, control_up);
     }
 
     // Park the main thread until a signal arrives; the waiter sets SHUTDOWN
@@ -790,7 +884,6 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -828,6 +921,7 @@ port = 27015
         assert_eq!(backends[0].interval, Duration::from_secs(10));
         assert_eq!(backends[0].timeout, Duration::from_millis(2000));
         assert_eq!(cfg.bpf.pin_dir, PathBuf::from(bpf::DEFAULT_PIN_DIR));
+        assert_eq!(cfg.control.listen, control::DEFAULT_LISTEN);
         let d = cfg.defaults;
         assert_eq!(d.ttl_secs, 30);
         assert_eq!(d.interval_secs, 10);
@@ -913,6 +1007,9 @@ timeout_ms = 900
 [bpf]
 pin_dir = "/tmp/pins"
 
+[control]
+listen = "127.0.0.1:28000"
+
 [defaults]
 ttl_secs = 60
 interval_secs = 5
@@ -934,6 +1031,7 @@ port = 27016
         )
         .unwrap();
         assert_eq!(cfg.bpf.pin_dir, PathBuf::from("/tmp/pins"));
+        assert_eq!(cfg.control.listen, "127.0.0.1:28000");
         assert_eq!(cfg.defaults.ttl_secs, 60);
         assert_eq!(backends.len(), 2);
         assert_eq!(backends[0].mac, Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]));

@@ -74,6 +74,10 @@ enum Cmd {
         /// the config's [metrics] listen; unset = off)
         #[arg(long)]
         metrics_listen: Option<String>,
+        /// Listen address for the plugin event endpoint (wins over the
+        /// config's [control] listen; default 127.0.0.1:27299)
+        #[arg(long)]
+        control_listen: Option<String>,
     },
 }
 
@@ -97,6 +101,7 @@ fn main() -> ExitCode {
         Cmd::Serve {
             config,
             metrics_listen,
+            control_listen,
         } => {
             // An explicit --pin-dir wins; otherwise the daemon config's
             // [bpf] pin_dir applies.
@@ -117,7 +122,19 @@ fn main() -> ExitCode {
                 },
                 None => None,
             };
-            daemon::serve(config, override_dir, metrics_listen)
+            let control_listen = match control_listen {
+                Some(addr) => match addr.parse() {
+                    Ok(a) => Some(a),
+                    Err(_) => {
+                        eprintln!(
+                            "a2scache: error: bad --control-listen address `{addr}` (want ip:port)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            daemon::serve(config, override_dir, metrics_listen, control_listen)
         }
     };
 

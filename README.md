@@ -153,6 +153,10 @@ per_ip_refill_per_s = 2000
 global_capacity = 200000   # token bucket: all sources combined
 global_refill_per_s = 50000
 
+# [control]
+# listen = "127.0.0.1:27299"  # plugin event endpoint (loopback, no auth;
+                              # `serve --control-listen ADDR` wins)
+
 # [metrics]
 # listen = "127.0.0.1:9103"   # Prometheus /metrics endpoint (off unless set;
                               # `serve --metrics-listen ADDR` wins)
@@ -196,6 +200,40 @@ Notes:
   synthesized replies; otherwise the MAC recorded at `attach` time is
   used. (BPF holds a single global MAC; per-instance MACs for backends on
   other hosts are not supported yet.)
+- `[control] listen` is the localhost HTTP endpoint the SourceMod plugin
+  posts to (default `127.0.0.1:27299`). It has no authentication:
+  non-loopback listen addresses are rejected, and anything that can
+  connect to `127.0.0.1` is already on the host. A bind failure is
+  non-fatal — the interval refresh keeps working.
+
+## Instant refresh from a SourceMod plugin
+
+A2S has no "player joined" packet — the query stream cannot reveal a roster
+change — so an in-BPF heuristic cannot detect one. The authoritative signal
+comes from the game server itself. `sourcemod/a2scache_invalidate.sp` uses
+the **SteamWorks extension** to POST a tiny form to the daemon's `[control]`
+endpoint on `OnClientPutInServer`, `OnClientDisconnect` and `OnMapStart`:
+
+```
+POST http://127.0.0.1:27299/event
+port=27015&reason=join
+```
+
+`port` is the game server's `hostport`, which identifies the `[[server]]`
+entry (ports are unique per host). No player IPs are sent — the daemon
+refetches both INFO and PLAYER from the backend itself, so it learns the
+new player count/roster/map from the authoritative source.
+
+On an event the refresh loop wakes within its 250 ms tick, waits 200 ms for
+the server's A2S state to settle, then does one challenge dance and swaps in
+the new payload. **There is no stale window**: the old entry keeps being
+served until the new one is written, so clients never see an invalidated-but-
+empty cache and the backend does not take a burst of pass-through traffic.
+
+Build the plugin against SourceMod 1.10+ with `<steamworks>` available and
+install the resulting `.smx` under `addons/sourcemod/plugins/`. The control
+port can be changed with `a2scache_control_port` in the plugin's auto-exec
+config (and `[control] listen` / `--control-listen` on the daemon).
 
 ## Rate limiting
 
@@ -266,6 +304,8 @@ and the daemon runs without metrics.
 | `a2scache_entry_ttl_seconds{ip,port}` | gauge | effective per-instance freshness window recorded in the entry |
 | `a2scache_backend_up{ip,port}` | gauge | `1` if the daemon's last refresh of that backend succeeded |
 | `a2scache_backend_refreshes_total{ip,port,result}` | counter | refresh cycles; `result` = `success`\|`failure` |
+| `a2scache_refresh_triggers_total{ip,port,reason}` | counter | what started each refresh: `interval` timer or `plugin` event |
+| `a2scache_control_up` | gauge | `1` if the localhost plugin control endpoint is listening |
 | `a2scache_backend_last_success_seconds{ip,port}` | gauge | Unix time of the last successful refresh (`0` = never) |
 | `a2scache_backend_last_refresh_latency_seconds{ip,port}` | gauge | wall time of the last completed refresh cycle |
 | `a2scache_daemon_uptime_seconds` / `a2scache_daemon_backends` | gauge | daemon wall time / configured `[[server]]` count |
